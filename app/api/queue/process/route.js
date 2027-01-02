@@ -1,14 +1,17 @@
+
 import { neon } from '@neondatabase/serverless';
 
 const sql = neon(process.env.DATABASE_URL);
 
 const BATCH_SIZE = 500;
-const CONCURRENCY = 100;
+const CONCURRENCY = 40;
 
 const headers = {
   'Cache-Control': 'no-store'
 };
 
+// Only performs the HTTP check.
+// Database writes are handled separately in batches.
 async function checkCode(item) {
   try {
     const response = await fetch(
@@ -36,87 +39,132 @@ async function checkCode(item) {
       }
     }
 
-    if (destination) {
-      await sql`
-        INSERT INTO matches (code, destination)
-        VALUES (${item.code}, ${destination})
-        ON CONFLICT (code) DO NOTHING
-      `;
-    }
-
-    const result = destination ? 'match' : 'no_match';
-
-    await sql`
-      UPDATE code_queue
-      SET status = 'processed',
-          processed_at = NOW(),
-          checked_at = NOW(),
-          processing_started_at = NULL,
-          last_result = ${result},
-          last_error = NULL
-      WHERE id = ${item.id}
-        AND status = 'processing'
-    `;
-
-    try {
-      await sql`
-        INSERT INTO activity_logs (event_type, code, details)
-        VALUES (
-          ${destination ? 'match' : 'checked'},
-          ${item.code},
-          ${
-            destination
-              ? 'Redirect matched 28aff.com. Source: ' + item.source
-              : 'No matching redirect. Source: ' + item.source
-          }
-        )
-      `;
-    } catch (logError) {
-      console.error('Activity log error:', logError);
-    }
-
     return {
+      id: item.id,
       code: item.code,
       source: item.source,
-      result,
+      result: destination ? 'match' : 'no_match',
       destination,
-      success: true
+      error: null
     };
 
   } catch (error) {
-    const message = String(
-      error.message || 'Check failed'
-    ).slice(0, 500);
-
-    try {
-      await sql`
-        UPDATE code_queue
-        SET status = 'failed',
-            processed_at = NOW(),
-            checked_at = NOW(),
-            processing_started_at = NULL,
-            last_result = 'error',
-            last_error = ${message}
-        WHERE id = ${item.id}
-          AND status = 'processing'
-      `;
-
-      await sql`
-        INSERT INTO activity_logs (event_type, code, details)
-        VALUES ('failed', ${item.code}, ${message})
-      `;
-    } catch (saveError) {
-      console.error('Unable to save failed code:', saveError);
-    }
-
     return {
+      id: item.id,
       code: item.code,
       source: item.source,
       result: 'error',
-      error: message,
-      success: false
+      destination: null,
+      error: String(
+        error.message || 'Check failed'
+      ).slice(0, 500)
     };
   }
+}
+
+async function runChecks(items) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+
+  async function worker() {
+    while (true) {
+      const index = nextIndex++;
+
+      if (index >= items.length) return;
+
+      results[index] = await checkCode(items[index]);
+    }
+  }
+
+  await Promise.all(
+    Array.from(
+      {
+        length: Math.min(CONCURRENCY, items.length)
+      },
+      () => worker()
+    )
+  );
+
+  return results;
+}
+
+// Save all results through one database statement.
+async function saveResults(results) {
+  if (!results.length) return;
+
+  const payload = JSON.stringify(results);
+
+  await sql`
+    WITH input AS (
+      SELECT *
+      FROM jsonb_to_recordset(${payload}::jsonb)
+      AS item(
+        id BIGINT,
+        code VARCHAR(7),
+        source VARCHAR,
+        result VARCHAR,
+        destination TEXT,
+        error TEXT
+      )
+    ),
+
+    saved_matches AS (
+      INSERT INTO matches (code, destination)
+      SELECT code, destination
+      FROM input
+      WHERE result = 'match'
+      ON CONFLICT (code) DO NOTHING
+      RETURNING code
+    ),
+
+    updated_queue AS (
+      UPDATE code_queue AS q
+      SET
+        status = CASE
+          WHEN item.result = 'error' THEN 'failed'
+          ELSE 'processed'
+        END,
+        processed_at = NOW(),
+        checked_at = NOW(),
+        processing_started_at = NULL,
+        last_result = item.result,
+        last_error = item.error
+      FROM input AS item
+      WHERE q.id = item.id
+        AND q.status = 'processing'
+      RETURNING q.id
+    ),
+
+    saved_logs AS (
+      INSERT INTO activity_logs (
+        event_type,
+        code,
+        details
+      )
+      SELECT
+        CASE
+          WHEN result = 'match' THEN 'match'
+          ELSE 'failed'
+        END,
+        code,
+        CASE
+          WHEN result = 'match'
+            THEN 'Redirect matched 28aff.com. Source: ' || source
+          ELSE error
+        END
+      FROM input
+      WHERE result IN ('match', 'error')
+      RETURNING id
+    )
+
+    SELECT
+      (SELECT COUNT(*) FROM updated_queue)::INTEGER
+        AS updated_count,
+      (SELECT COUNT(*) FROM saved_matches)::INTEGER
+        AS matches_saved,
+      (SELECT COUNT(*) FROM saved_logs)::INTEGER
+        AS logs_saved
+  `;
 }
 
 export async function POST(request) {
@@ -141,7 +189,6 @@ export async function POST(request) {
     }
 
     // Claim pending codes and recover stale processing codes.
-    // Manual checks without a jobId retain their existing behaviour.
     const claimed = await sql`
       WITH candidates AS (
         SELECT q.id
@@ -174,41 +221,23 @@ export async function POST(request) {
         FOR UPDATE OF q SKIP LOCKED
       )
       UPDATE code_queue AS q
-      SET status = 'processing',
-          processing_started_at = NOW(),
-          last_error = NULL
+      SET
+        status = 'processing',
+        processing_started_at = NOW(),
+        last_error = NULL
       FROM candidates
       WHERE q.id = candidates.id
       RETURNING q.id, q.code, q.source
     `;
 
-    const results = new Array(claimed.length);
-    let nextIndex = 0;
+    // Perform HTTP checks without individual database writes.
+    const results = await runChecks(claimed);
 
-    async function worker() {
-      while (true) {
-        const index = nextIndex++;
+    // If this database operation fails, leave claimed rows
+    // processing so they can be recovered after the timeout.
+    await saveResults(results);
 
-        if (index >= claimed.length) return;
-
-        results[index] = await checkCode(claimed[index]);
-      }
-    }
-
-    if (claimed.length > 0) {
-      await Promise.all(
-        Array.from(
-          {
-            length: Math.min(CONCURRENCY, claimed.length)
-          },
-          () => worker()
-        )
-      );
-    }
-
-    // Check the real remaining workload.
-    // Other workers may still be processing rows that were not
-    // available to this request because of SKIP LOCKED.
+    // Check the remaining workload.
     const remaining = await sql`
       SELECT
         COUNT(*) FILTER (
@@ -249,7 +278,23 @@ export async function POST(request) {
       batchSize: claimed.length,
       pendingCount,
       processingCount,
-      results
+      checked: results.filter(
+        item => item.result !== 'error'
+      ).length,
+      matches: results.filter(
+        item => item.result === 'match'
+      ).length,
+      failed: results.filter(
+        item => item.result === 'error'
+      ).length,
+      results: results.map(item => ({
+        code: item.code,
+        source: item.source,
+        result: item.result,
+        destination: item.destination,
+        error: item.error,
+        success: item.result !== 'error'
+      }))
     }, { headers });
 
   } catch (error) {
