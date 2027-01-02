@@ -4,10 +4,9 @@ import { randomInt, randomUUID } from 'node:crypto';
 
 const sql = neon(process.env.DATABASE_URL);
 
+const CHUNK_SIZE = 5000;
 const CHARS =
   'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-
-const CHUNK_SIZE = 5000;
 
 function generateCode() {
   let code = '';
@@ -17,6 +16,16 @@ function generateCode() {
   }
 
   return code;
+}
+
+function generateUniqueCandidates(count) {
+  const codes = new Set();
+
+  while (codes.size < count) {
+    codes.add(generateCode());
+  }
+
+  return [...codes];
 }
 
 export async function POST(request) {
@@ -36,7 +45,6 @@ export async function POST(request) {
 
     token = randomUUID();
 
-    // A new batch can only start while the job is active.
     const locked = await sql`
       UPDATE generation_jobs
       SET lock_token = ${token},
@@ -82,22 +90,17 @@ export async function POST(request) {
 
     const job = locked[0];
 
-    const codes = new Set();
+    // Generate unique candidates inside this batch.
+    const candidates = generateUniqueCandidates(CHUNK_SIZE);
 
-    while (codes.size < CHUNK_SIZE) {
-      codes.add(generateCode());
-    }
-
-    // An already-started batch may finish while the job is pausing.
-    // No new batch can acquire a lock once pausing begins.
+    // PostgreSQL remains the final authority on uniqueness.
+    // Existing codes are rejected by the global unique constraint.
     const updated = await sql`
       WITH inserted AS (
         INSERT INTO generation_job_codes (job_id, code)
         SELECT ${jobId}, item.code
         FROM jsonb_to_recordset(
-          ${JSON.stringify(
-            [...codes].map(code => ({ code }))
-          )}::jsonb
+          ${JSON.stringify(candidates.map(code => ({ code })))}::jsonb
         ) AS item(code VARCHAR(7))
         WHERE EXISTS (
           SELECT 1
@@ -133,12 +136,16 @@ export async function POST(request) {
       );
     }
 
+    const inserted = (
+      Number(updated[0].generated_count) -
+      Number(job.generated_count)
+    );
+
     return Response.json({
       success: true,
       batchSize: CHUNK_SIZE,
-      inserted:
-        Number(updated[0].generated_count) -
-        Number(job.generated_count),
+      inserted,
+      duplicatesSkipped: CHUNK_SIZE - inserted,
       job: updated[0]
     });
 
